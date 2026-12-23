@@ -1,10 +1,10 @@
-"""Entry point for AIRCTRL — Touchless AI Air Mouse."""
+"""Entry point for AIRCTRL Pro — Touchless AI Control Suite."""
 
 from src.app import AirCtrlApp
 
 
 def main() -> None:
-    """Launch the AIRCTRL desktop dashboard."""
+    """Launch the AIRCTRL Pro desktop dashboard."""
     app = AirCtrlApp()
     app.mainloop()
 

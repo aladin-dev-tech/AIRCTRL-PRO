@@ -1,1 +1,1 @@
-"""AIRCTRL — Touchless AI Air Mouse package."""
+"""AIRCTRL Pro — Touchless AI Control Suite package."""

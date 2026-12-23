@@ -1,11 +1,12 @@
-"""CustomTkinter dark-themed desktop dashboard for AIRCTRL."""
+"""CustomTkinter dark-themed desktop dashboard for AIRCTRL Pro."""
 
 from __future__ import annotations
 
 import threading
 import time
 from dataclasses import dataclass
-from typing import Optional
+from tkinter import colorchooser
+from typing import Dict, Optional, Tuple
 
 import customtkinter as ctk
 import cv2
@@ -13,9 +14,11 @@ import numpy as np
 from PIL import Image
 
 from src import config
+from src.canvas import AirCanvas
 from src.controller import MouseController
-from src.gestures import GestureRecognizer, GestureResult, GestureState
+from src.gestures import AppMode, GestureRecognizer, GestureResult, GestureState
 from src.tracker import HandTracker
+from src.volume import VolumeController
 
 
 @dataclass
@@ -25,9 +28,14 @@ class FrameSnapshot:
     rgb_frame: Optional[np.ndarray] = None
     frame_seq: int = 0
     fps: float = 0.0
+    mode: AppMode = AppMode.MOUSE
     gesture: GestureState = GestureState.IDLE
     paused: bool = False
     running: bool = False
+    volume_percent: int = config.VOLUME_DEFAULT_PERCENT
+    canvas_cursor: Optional[Tuple[int, int]] = None
+    canvas_drawing: bool = False
+    canvas_version: int = 0
     notice: str = ""
     error: str = ""
 
@@ -43,22 +51,28 @@ class AirCtrlApp(ctk.CTk):
 
         self.title(config.APP_TITLE)
         self.geometry(f"{config.WINDOW_WIDTH}x{config.WINDOW_HEIGHT}")
-        self.minsize(940, 560)
+        self.minsize(980, 620)
         self.configure(fg_color=config.COLOR_BG)
 
         self.controller = MouseController()
-        self.recognizer = GestureRecognizer()
+        self.recognizer = GestureRecognizer(mode=AppMode(config.DEFAULT_MODE))
+        self.volume = VolumeController()
+        self.canvas = AirCanvas()
 
         self._stop_event = threading.Event()
         self._worker_thread: Optional[threading.Thread] = None
         self._state_lock = threading.Lock()
-        self._latest = FrameSnapshot()
+        self._active_mode: AppMode = AppMode(config.DEFAULT_MODE)
+        self._latest = FrameSnapshot(
+            mode=self._active_mode,
+            volume_percent=self.volume.current_percent,
+        )
         self._ui_after_id: Optional[str] = None
         self._is_closing = False
 
         self._placeholder_img = self._make_placeholder_image(
             "Camera Stopped",
-            "Click 'Start Air Mouse' to begin touchless control",
+            "Click 'Start AIRCTRL' to begin touchless control",
         )
         self._ctk_feed_image = ctk.CTkImage(
             light_image=self._placeholder_img,
@@ -68,14 +82,23 @@ class AirCtrlApp(ctk.CTk):
         self._last_error_rendered: str = ""
         self._last_frame_seq: int = -1
 
+        # Air Canvas detached overlay window state (main-thread only)
+        self._canvas_window: Optional[ctk.CTkToplevel] = None
+        self._canvas_label: Optional[ctk.CTkLabel] = None
+        self._canvas_status_label: Optional[ctk.CTkLabel] = None
+        self._canvas_ctk_image: Optional[ctk.CTkImage] = None
+        self._last_canvas_render_key: Optional[Tuple[int, Optional[Tuple[int, int]], bool]] = None
+        self._swatch_buttons: Dict[str, ctk.CTkButton] = {}
+
         self._build_ui()
+        self._apply_mode_ui(self._active_mode, auto_open_canvas=False)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._schedule_ui_refresh()
 
     # ------------------------------------------------------------------ UI setup
     def _build_ui(self) -> None:
         self.grid_columnconfigure(0, weight=1)
-        self.grid_columnconfigure(1, weight=0, minsize=310)
+        self.grid_columnconfigure(1, weight=0, minsize=330)
         self.grid_rowconfigure(0, weight=1)
 
         # Left column: Live video feed panel
@@ -138,7 +161,7 @@ class AirCtrlApp(ctk.CTk):
             corner_radius=14,
             border_width=1,
             border_color=config.COLOR_BORDER,
-            width=310,
+            width=330,
         )
         sidebar.grid(row=0, column=1, padx=(6, 16), pady=16, sticky="nsew")
         sidebar.grid_propagate(False)
@@ -146,22 +169,53 @@ class AirCtrlApp(ctk.CTk):
 
         # Header
         header_frame = ctk.CTkFrame(sidebar, fg_color="transparent")
-        header_frame.grid(row=0, column=0, padx=16, pady=(16, 8), sticky="ew")
+        header_frame.grid(row=0, column=0, padx=16, pady=(14, 6), sticky="ew")
 
+        title_row = ctk.CTkFrame(header_frame, fg_color="transparent")
+        title_row.pack(anchor="w")
         ctk.CTkLabel(
-            header_frame,
+            title_row,
             text="AIRCTRL",
             font=ctk.CTkFont(size=24, weight="bold"),
             text_color=config.COLOR_ACCENT,
-            anchor="w",
-        ).pack(anchor="w")
+        ).pack(side="left")
+        ctk.CTkLabel(
+            title_row,
+            text="PRO",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=config.COLOR_CANVAS_ACCENT,
+            text_color="#0d1117",
+            corner_radius=6,
+            padx=7,
+            pady=2,
+        ).pack(side="left", padx=(8, 0), pady=(3, 0))
+
         ctk.CTkLabel(
             header_frame,
-            text="Touchless AI Air Mouse",
+            text="Touchless AI Control Suite",
             font=ctk.CTkFont(size=12),
             text_color=config.COLOR_MUTED,
             anchor="w",
         ).pack(anchor="w")
+
+        # Mode Selector (Mouse | Volume | Canvas)
+        self._mode_selector = ctk.CTkSegmentedButton(
+            sidebar,
+            values=list(config.MODES),
+            command=self._on_mode_change,
+            height=34,
+            font=ctk.CTkFont(size=12, weight="bold"),
+            fg_color=config.COLOR_CARD,
+            selected_color=config.COLOR_ACCENT,
+            selected_hover_color="#06b6d4",
+            unselected_color=config.COLOR_CARD,
+            unselected_hover_color="#2b3444",
+            text_color=config.COLOR_TEXT,
+            text_color_disabled=config.COLOR_MUTED,
+            corner_radius=8,
+        )
+        self._mode_selector.set(self._active_mode.value)
+        self._mode_selector.grid(row=1, column=0, padx=16, pady=(6, 8), sticky="ew")
 
         # Status & Gesture Card
         status_card = ctk.CTkFrame(
@@ -171,7 +225,7 @@ class AirCtrlApp(ctk.CTk):
             border_width=1,
             border_color=config.COLOR_BORDER,
         )
-        status_card.grid(row=1, column=0, padx=16, pady=8, sticky="ew")
+        status_card.grid(row=2, column=0, padx=16, pady=4, sticky="ew")
         status_card.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
@@ -179,7 +233,7 @@ class AirCtrlApp(ctk.CTk):
             text="STATUS",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=config.COLOR_MUTED,
-        ).grid(row=0, column=0, padx=12, pady=(10, 4), sticky="w")
+        ).grid(row=0, column=0, padx=12, pady=(8, 3), sticky="w")
 
         self._status_badge = ctk.CTkLabel(
             status_card,
@@ -191,22 +245,37 @@ class AirCtrlApp(ctk.CTk):
             padx=10,
             pady=2,
         )
-        self._status_badge.grid(row=0, column=1, padx=12, pady=(10, 4), sticky="e")
+        self._status_badge.grid(row=0, column=1, padx=12, pady=(8, 3), sticky="e")
+
+        ctk.CTkLabel(
+            status_card,
+            text="MODE",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=config.COLOR_MUTED,
+        ).grid(row=1, column=0, padx=12, pady=2, sticky="w")
+
+        self._mode_badge = ctk.CTkLabel(
+            status_card,
+            text=self._active_mode.value.upper(),
+            font=ctk.CTkFont(family="Consolas", size=12, weight="bold"),
+            text_color=config.COLOR_ACCENT,
+        )
+        self._mode_badge.grid(row=1, column=1, padx=12, pady=2, sticky="e")
 
         ctk.CTkLabel(
             status_card,
             text="GESTURE",
             font=ctk.CTkFont(size=11, weight="bold"),
             text_color=config.COLOR_MUTED,
-        ).grid(row=1, column=0, padx=12, pady=(4, 10), sticky="w")
+        ).grid(row=2, column=0, padx=12, pady=(2, 8), sticky="w")
 
         self._gesture_label = ctk.CTkLabel(
             status_card,
             text="IDLE",
-            font=ctk.CTkFont(family="Consolas", size=14, weight="bold"),
+            font=ctk.CTkFont(family="Consolas", size=13, weight="bold"),
             text_color=config.COLOR_TEXT,
         )
-        self._gesture_label.grid(row=1, column=1, padx=12, pady=(4, 10), sticky="e")
+        self._gesture_label.grid(row=2, column=1, padx=12, pady=(2, 8), sticky="e")
 
         # Notice bar (errors / FailSafe messages)
         self._notice_label = ctk.CTkLabel(
@@ -214,84 +283,33 @@ class AirCtrlApp(ctk.CTk):
             text="",
             font=ctk.CTkFont(size=11),
             text_color=config.COLOR_PAUSED,
-            wraplength=268,
+            wraplength=290,
             justify="left",
             anchor="w",
         )
-        self._notice_label.grid(row=2, column=0, padx=18, pady=(0, 4), sticky="ew")
+        self._notice_label.grid(row=3, column=0, padx=18, pady=(0, 2), sticky="ew")
 
-        # Sliders Card
-        sliders_card = ctk.CTkFrame(
-            sidebar,
-            fg_color=config.COLOR_CARD,
-            corner_radius=10,
-            border_width=1,
-            border_color=config.COLOR_BORDER,
-        )
-        sliders_card.grid(row=3, column=0, padx=16, pady=6, sticky="ew")
-        sliders_card.grid_columnconfigure(0, weight=1)
-
-        # Sensitivity slider
-        self._sens_value_label = self._add_slider_header(
-            sliders_card, 0, "Sensitivity", f"{config.CURSOR_SENSITIVITY:.2f}×"
-        )
-        self._sens_slider = ctk.CTkSlider(
-            sliders_card,
-            from_=config.SENSITIVITY_MIN,
-            to=config.SENSITIVITY_MAX,
-            number_of_steps=30,
-            command=self._on_sensitivity_change,
-            progress_color=config.COLOR_ACCENT,
-        )
-        self._sens_slider.set(config.CURSOR_SENSITIVITY)
-        self._sens_slider.grid(row=1, column=0, columnspan=2, padx=12, pady=(0, 10), sticky="ew")
-
-        # Smoothing alpha slider
-        self._smooth_value_label = self._add_slider_header(
-            sliders_card, 2, "Smoothing (EMA α)", f"{config.EMA_ALPHA:.2f}"
-        )
-        self._smooth_slider = ctk.CTkSlider(
-            sliders_card,
-            from_=config.EMA_ALPHA_MIN,
-            to=config.EMA_ALPHA_MAX,
-            number_of_steps=30,
-            command=self._on_smoothing_change,
-            progress_color=config.COLOR_ACCENT,
-        )
-        self._smooth_slider.set(config.EMA_ALPHA)
-        self._smooth_slider.grid(row=3, column=0, columnspan=2, padx=12, pady=(0, 10), sticky="ew")
-
-        # Scroll speed slider
-        self._scroll_value_label = self._add_slider_header(
-            sliders_card, 4, "Scroll Speed", f"{config.SCROLL_SENSITIVITY:.2f}×"
-        )
-        self._scroll_slider = ctk.CTkSlider(
-            sliders_card,
-            from_=config.SCROLL_SENSITIVITY_MIN,
-            to=config.SCROLL_SENSITIVITY_MAX,
-            number_of_steps=36,
-            command=self._on_scroll_change,
-            progress_color=config.COLOR_ACCENT,
-        )
-        self._scroll_slider.set(config.SCROLL_SENSITIVITY)
-        self._scroll_slider.grid(row=5, column=0, columnspan=2, padx=12, pady=(0, 12), sticky="ew")
+        # Dynamic Mode Control Cards (only the active one is gridded at row 4)
+        self._mouse_card = self._build_mouse_controls(sidebar)
+        self._volume_card = self._build_volume_controls(sidebar)
+        self._canvas_card = self._build_canvas_controls(sidebar)
 
         # Primary Controls
         self._toggle_btn = ctk.CTkButton(
             sidebar,
-            text="Start Air Mouse",
-            height=40,
+            text="Start AIRCTRL",
+            height=38,
             font=ctk.CTkFont(size=14, weight="bold"),
             fg_color=config.COLOR_ACTIVE,
             hover_color="#059669",
             command=self._toggle_running,
         )
-        self._toggle_btn.grid(row=4, column=0, padx=16, pady=(10, 6), sticky="ew")
+        self._toggle_btn.grid(row=5, column=0, padx=16, pady=(8, 6), sticky="ew")
 
         self._pause_btn = ctk.CTkButton(
             sidebar,
             text="Pause Tracking",
-            height=34,
+            height=32,
             font=ctk.CTkFont(size=12, weight="bold"),
             fg_color=config.COLOR_CARD,
             hover_color="#2d3748",
@@ -300,9 +318,9 @@ class AirCtrlApp(ctk.CTk):
             state="disabled",
             command=self._toggle_pause,
         )
-        self._pause_btn.grid(row=5, column=0, padx=16, pady=(0, 10), sticky="ew")
+        self._pause_btn.grid(row=6, column=0, padx=16, pady=(0, 8), sticky="ew")
 
-        # Gesture Guide Card
+        # Gesture Guide Card (updates dynamically per mode)
         guide_card = ctk.CTkFrame(
             sidebar,
             fg_color=config.COLOR_CARD,
@@ -310,29 +328,289 @@ class AirCtrlApp(ctk.CTk):
             border_width=1,
             border_color=config.COLOR_BORDER,
         )
-        guide_card.grid(row=6, column=0, padx=16, pady=(0, 14), sticky="ew")
+        guide_card.grid(row=7, column=0, padx=16, pady=(0, 14), sticky="ew")
 
         ctk.CTkLabel(
             guide_card,
             text="GESTURE GUIDE",
             font=ctk.CTkFont(size=10, weight="bold"),
             text_color=config.COLOR_MUTED,
-        ).pack(anchor="w", padx=12, pady=(8, 4))
+        ).pack(anchor="w", padx=12, pady=(8, 3))
 
-        guide_text = (
-            "Index Up  →  Move Cursor\n"
-            "Thumb + Index Pinch  →  Left Click\n"
-            "Index + Middle Pinch  →  Right Click\n"
-            "Index + Middle Apart  →  Scroll"
-        )
-        ctk.CTkLabel(
+        self._guide_label = ctk.CTkLabel(
             guide_card,
-            text=guide_text,
+            text="",
             font=ctk.CTkFont(size=11),
             text_color=config.COLOR_TEXT,
             justify="left",
             anchor="w",
-        ).pack(anchor="w", padx=12, pady=(0, 10))
+        )
+        self._guide_label.pack(anchor="w", padx=12, pady=(0, 10))
+
+    def _build_mouse_controls(self, parent: ctk.CTkFrame) -> ctk.CTkFrame:
+        card = ctk.CTkFrame(
+            parent,
+            fg_color=config.COLOR_CARD,
+            corner_radius=10,
+            border_width=1,
+            border_color=config.COLOR_BORDER,
+        )
+        card.grid_columnconfigure(0, weight=1)
+
+        self._sens_value_label = self._add_slider_header(
+            card, 0, "Sensitivity", f"{config.CURSOR_SENSITIVITY:.2f}×"
+        )
+        self._sens_slider = ctk.CTkSlider(
+            card,
+            from_=config.SENSITIVITY_MIN,
+            to=config.SENSITIVITY_MAX,
+            number_of_steps=30,
+            command=self._on_sensitivity_change,
+            progress_color=config.COLOR_ACCENT,
+        )
+        self._sens_slider.set(config.CURSOR_SENSITIVITY)
+        self._sens_slider.grid(row=1, column=0, columnspan=2, padx=12, pady=(0, 8), sticky="ew")
+
+        self._smooth_value_label = self._add_slider_header(
+            card, 2, "Smoothing (EMA α)", f"{config.EMA_ALPHA:.2f}"
+        )
+        self._smooth_slider = ctk.CTkSlider(
+            card,
+            from_=config.EMA_ALPHA_MIN,
+            to=config.EMA_ALPHA_MAX,
+            number_of_steps=30,
+            command=self._on_smoothing_change,
+            progress_color=config.COLOR_ACCENT,
+        )
+        self._smooth_slider.set(config.EMA_ALPHA)
+        self._smooth_slider.grid(row=3, column=0, columnspan=2, padx=12, pady=(0, 8), sticky="ew")
+
+        self._scroll_value_label = self._add_slider_header(
+            card, 4, "Scroll Speed", f"{config.SCROLL_SENSITIVITY:.2f}×"
+        )
+        self._scroll_slider = ctk.CTkSlider(
+            card,
+            from_=config.SCROLL_SENSITIVITY_MIN,
+            to=config.SCROLL_SENSITIVITY_MAX,
+            number_of_steps=36,
+            command=self._on_scroll_change,
+            progress_color=config.COLOR_ACCENT,
+        )
+        self._scroll_slider.set(config.SCROLL_SENSITIVITY)
+        self._scroll_slider.grid(row=5, column=0, columnspan=2, padx=12, pady=(0, 12), sticky="ew")
+        return card
+
+    def _build_volume_controls(self, parent: ctk.CTkFrame) -> ctk.CTkFrame:
+        card = ctk.CTkFrame(
+            parent,
+            fg_color=config.COLOR_CARD,
+            corner_radius=10,
+            border_width=1,
+            border_color=config.COLOR_BORDER,
+        )
+        card.grid_columnconfigure(0, weight=1)
+
+        header = ctk.CTkFrame(card, fg_color="transparent")
+        header.grid(row=0, column=0, padx=12, pady=(10, 2), sticky="ew")
+        header.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            header,
+            text="SYSTEM VOLUME",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=config.COLOR_MUTED,
+        ).grid(row=0, column=0, sticky="w")
+
+        self._vol_backend_label = ctk.CTkLabel(
+            header,
+            text=self.volume.backend_name,
+            font=ctk.CTkFont(size=10),
+            text_color=config.COLOR_ACTIVE if self.volume.is_available else config.COLOR_PAUSED,
+        )
+        self._vol_backend_label.grid(row=0, column=1, sticky="e")
+
+        self._vol_pct_label = ctk.CTkLabel(
+            card,
+            text=f"{self.volume.current_percent:d}%",
+            font=ctk.CTkFont(family="Consolas", size=34, weight="bold"),
+            text_color=config.COLOR_ACCENT,
+        )
+        self._vol_pct_label.grid(row=1, column=0, padx=12, pady=(2, 4))
+
+        self._vol_progress = ctk.CTkProgressBar(
+            card,
+            height=14,
+            corner_radius=7,
+            fg_color="#0f141c",
+            progress_color=config.COLOR_ACTIVE,
+        )
+        self._vol_progress.set(self.volume.current_percent / 100.0)
+        self._vol_progress.grid(row=2, column=0, padx=12, pady=(2, 10), sticky="ew")
+
+        preset_row = ctk.CTkFrame(card, fg_color="transparent")
+        preset_row.grid(row=3, column=0, padx=12, pady=(0, 8), sticky="ew")
+        preset_row.grid_columnconfigure((0, 1, 2), weight=1)
+
+        for col, (label, pct) in enumerate((("Mute", 0), ("50%", 50), ("100%", 100))):
+            ctk.CTkButton(
+                preset_row,
+                text=label,
+                height=26,
+                font=ctk.CTkFont(size=11, weight="bold"),
+                fg_color="#273041",
+                hover_color="#354156",
+                command=lambda p=pct: self._set_volume_preset(p),
+            ).grid(row=0, column=col, padx=3, sticky="ew")
+
+        vol_smooth_header = ctk.CTkFrame(card, fg_color="transparent")
+        vol_smooth_header.grid(row=4, column=0, padx=12, pady=(2, 2), sticky="ew")
+        vol_smooth_header.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            vol_smooth_header,
+            text="Volume Smoothing",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=config.COLOR_TEXT,
+        ).grid(row=0, column=0, sticky="w")
+        self._vol_smooth_value_label = ctk.CTkLabel(
+            vol_smooth_header,
+            text=f"{config.VOLUME_SMOOTHING_ALPHA:.2f}",
+            font=ctk.CTkFont(family="Consolas", size=12),
+            text_color=config.COLOR_ACCENT,
+        )
+        self._vol_smooth_value_label.grid(row=0, column=1, sticky="e")
+
+        self._vol_smooth_slider = ctk.CTkSlider(
+            card,
+            from_=config.VOLUME_SMOOTHING_MIN,
+            to=config.VOLUME_SMOOTHING_MAX,
+            number_of_steps=24,
+            command=self._on_volume_smoothing_change,
+            progress_color=config.COLOR_ACTIVE,
+        )
+        self._vol_smooth_slider.set(config.VOLUME_SMOOTHING_ALPHA)
+        self._vol_smooth_slider.grid(row=5, column=0, padx=12, pady=(0, 12), sticky="ew")
+        return card
+
+    def _build_canvas_controls(self, parent: ctk.CTkFrame) -> ctk.CTkFrame:
+        card = ctk.CTkFrame(
+            parent,
+            fg_color=config.COLOR_CARD,
+            corner_radius=10,
+            border_width=1,
+            border_color=config.COLOR_BORDER,
+        )
+        card.grid_columnconfigure(0, weight=1)
+
+        color_header = ctk.CTkFrame(card, fg_color="transparent")
+        color_header.grid(row=0, column=0, padx=12, pady=(10, 4), sticky="ew")
+        color_header.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            color_header,
+            text="BRUSH COLOR",
+            font=ctk.CTkFont(size=11, weight="bold"),
+            text_color=config.COLOR_MUTED,
+        ).grid(row=0, column=0, sticky="w")
+
+        self._active_color_chip = ctk.CTkFrame(
+            color_header,
+            width=40,
+            height=16,
+            corner_radius=4,
+            fg_color=self.canvas.color_hex,
+            border_width=1,
+            border_color="#ffffff",
+        )
+        self._active_color_chip.grid(row=0, column=1, sticky="e")
+
+        # Quick palette swatches
+        palette_row = ctk.CTkFrame(card, fg_color="transparent")
+        palette_row.grid(row=1, column=0, padx=10, pady=(2, 8), sticky="ew")
+        for idx, (name, hex_val) in enumerate(config.CANVAS_COLORS):
+            palette_row.grid_columnconfigure(idx, weight=1)
+            btn = ctk.CTkButton(
+                palette_row,
+                text="",
+                width=28,
+                height=26,
+                corner_radius=6,
+                fg_color=hex_val,
+                hover_color=hex_val,
+                border_width=2 if hex_val.lower() == self.canvas.color_hex.lower() else 1,
+                border_color="#ffffff" if hex_val.lower() == self.canvas.color_hex.lower() else config.COLOR_BORDER,
+                command=lambda c=hex_val: self._set_canvas_color(c),
+            )
+            btn.grid(row=0, column=idx, padx=3, sticky="ew")
+            self._swatch_buttons[hex_val.lower()] = btn
+            _ = name
+
+        # Color picker + clear buttons
+        action_row = ctk.CTkFrame(card, fg_color="transparent")
+        action_row.grid(row=2, column=0, padx=12, pady=(0, 8), sticky="ew")
+        action_row.grid_columnconfigure((0, 1), weight=1)
+
+        ctk.CTkButton(
+            action_row,
+            text="Color Picker...",
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#2b3444",
+            hover_color="#384458",
+            command=self._pick_canvas_color,
+        ).grid(row=0, column=0, padx=(0, 4), sticky="ew")
+
+        ctk.CTkButton(
+            action_row,
+            text="Clear Canvas",
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=config.COLOR_ERROR,
+            hover_color="#e11d48",
+            command=self._clear_canvas,
+        ).grid(row=0, column=1, padx=(4, 0), sticky="ew")
+
+        # Brush thickness slider
+        thick_header = ctk.CTkFrame(card, fg_color="transparent")
+        thick_header.grid(row=3, column=0, padx=12, pady=(2, 2), sticky="ew")
+        thick_header.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(
+            thick_header,
+            text="Brush Thickness",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color=config.COLOR_TEXT,
+        ).grid(row=0, column=0, sticky="w")
+        self._brush_value_label = ctk.CTkLabel(
+            thick_header,
+            text=f"{self.canvas.thickness} px",
+            font=ctk.CTkFont(family="Consolas", size=12),
+            text_color=config.COLOR_CANVAS_ACCENT,
+        )
+        self._brush_value_label.grid(row=0, column=1, sticky="e")
+
+        self._brush_slider = ctk.CTkSlider(
+            card,
+            from_=config.CANVAS_BRUSH_MIN,
+            to=config.CANVAS_BRUSH_MAX,
+            number_of_steps=config.CANVAS_BRUSH_MAX - config.CANVAS_BRUSH_MIN,
+            command=self._on_brush_thickness_change,
+            progress_color=config.COLOR_CANVAS_ACCENT,
+        )
+        self._brush_slider.set(self.canvas.thickness)
+        self._brush_slider.grid(row=4, column=0, padx=12, pady=(0, 8), sticky="ew")
+
+        # Toggle dedicated Air Canvas overlay window
+        self._canvas_window_btn = ctk.CTkButton(
+            card,
+            text="Open Canvas Window",
+            height=28,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=config.COLOR_CANVAS_ACCENT,
+            hover_color="#8b5cf6",
+            text_color="#0d1117",
+            command=self._toggle_canvas_window,
+        )
+        self._canvas_window_btn.grid(row=5, column=0, padx=12, pady=(0, 12), sticky="ew")
+        return card
 
     @staticmethod
     def _add_slider_header(
@@ -377,8 +655,11 @@ class AirCtrlApp(ctk.CTk):
             cv2.LINE_AA,
         )
 
-        # Wrap subtitle gently onto two lines if long
-        lines = [subtitle[i : i + 54] for i in range(0, len(subtitle), 54)] if len(subtitle) > 58 else [subtitle]
+        lines = (
+            [subtitle[i : i + 54] for i in range(0, len(subtitle), 54)]
+            if len(subtitle) > 58
+            else [subtitle]
+        )
         for idx, line in enumerate(lines[:3]):
             (sw, _), _ = cv2.getTextSize(line, font, 0.48, 1)
             cv2.putText(
@@ -393,6 +674,218 @@ class AirCtrlApp(ctk.CTk):
             )
         return Image.fromarray(canvas)
 
+    # ------------------------------------------------------------ Mode switching
+    def _get_active_mode(self) -> AppMode:
+        with self._state_lock:
+            return self._active_mode
+
+    def _on_mode_change(self, mode_label: str) -> None:
+        try:
+            new_mode = AppMode(mode_label)
+        except ValueError:
+            return
+
+        with self._state_lock:
+            if new_mode == self._active_mode:
+                return
+            self._active_mode = new_mode
+
+        self.recognizer.set_mode(new_mode)
+        self.controller.reset_smoothing()
+        self.volume.reset_smoothing()
+        self.canvas.lift_pen()
+
+        if new_mode == AppMode.VOLUME:
+            pct = self.volume.sync_from_system()
+            self._update_volume_ui(pct)
+
+        self._apply_mode_ui(new_mode, auto_open_canvas=(new_mode == AppMode.CANVAS))
+
+    def _apply_mode_ui(self, mode: AppMode, auto_open_canvas: bool = False) -> None:
+        self._mouse_card.grid_remove()
+        self._volume_card.grid_remove()
+        self._canvas_card.grid_remove()
+
+        if mode == AppMode.MOUSE:
+            self._mouse_card.grid(row=4, column=0, padx=16, pady=4, sticky="ew")
+            self._mode_badge.configure(text="MOUSE", text_color=config.COLOR_ACCENT)
+            self._guide_label.configure(
+                text=(
+                    "Index Up  →  Move Cursor\n"
+                    "Thumb + Index Pinch  →  Left Click\n"
+                    "Index + Middle Pinch  →  Right Click\n"
+                    "Index + Middle Apart  →  Scroll"
+                )
+            )
+        elif mode == AppMode.VOLUME:
+            self._volume_card.grid(row=4, column=0, padx=16, pady=4, sticky="ew")
+            self._mode_badge.configure(text="VOLUME", text_color=config.COLOR_ACTIVE)
+            self._update_volume_ui(self.volume.current_percent)
+            self._guide_label.configure(
+                text=(
+                    "Pinch Thumb + Index  →  Volume Down\n"
+                    "Spread Thumb + Index  →  Volume Up\n"
+                    "Use Pause Tracking to lock level\n"
+                    f"Audio: {self.volume.backend_name}"
+                )
+            )
+        else:
+            self._canvas_card.grid(row=4, column=0, padx=16, pady=4, sticky="ew")
+            self._mode_badge.configure(text="CANVAS", text_color=config.COLOR_CANVAS_ACCENT)
+            self._guide_label.configure(
+                text=(
+                    "Index Finger Up  →  Draw Smooth Stroke\n"
+                    "Index + Middle Together  →  Lift Pen\n"
+                    "Other Poses  →  Pen Paused / Lifted\n"
+                    "Strokes mirror live on webcam & window"
+                )
+            )
+            if auto_open_canvas:
+                self._show_canvas_window()
+
+    # -------------------------------------------------------- Air Canvas Window
+    def _ensure_canvas_window(self) -> None:
+        if self._canvas_window is not None and self._canvas_window.winfo_exists():
+            return
+
+        win = ctk.CTkToplevel(self)
+        win.title(config.CANVAS_WINDOW_TITLE)
+        win.geometry(f"{config.CANVAS_WINDOW_WIDTH}x{config.CANVAS_WINDOW_HEIGHT}")
+        win.minsize(680, 520)
+        win.configure(fg_color=config.COLOR_BG)
+        win.protocol("WM_DELETE_WINDOW", self._hide_canvas_window)
+        win.grid_columnconfigure(0, weight=1)
+        win.grid_rowconfigure(1, weight=1)
+
+        toolbar = ctk.CTkFrame(
+            win,
+            fg_color=config.COLOR_PANEL,
+            corner_radius=10,
+            border_width=1,
+            border_color=config.COLOR_BORDER,
+        )
+        toolbar.grid(row=0, column=0, padx=12, pady=(12, 6), sticky="ew")
+        toolbar.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            toolbar,
+            text="AIR CANVAS",
+            font=ctk.CTkFont(size=13, weight="bold"),
+            text_color=config.COLOR_CANVAS_ACCENT,
+        ).grid(row=0, column=0, padx=12, pady=8, sticky="w")
+
+        self._canvas_status_label = ctk.CTkLabel(
+            toolbar,
+            text="PEN UP · Index up to draw",
+            font=ctk.CTkFont(family="Consolas", size=11),
+            text_color=config.COLOR_MUTED,
+        )
+        self._canvas_status_label.grid(row=0, column=1, padx=8, pady=8, sticky="w")
+
+        ctk.CTkButton(
+            toolbar,
+            text="Color...",
+            width=74,
+            height=26,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color="#2b3444",
+            hover_color="#384458",
+            command=self._pick_canvas_color,
+        ).grid(row=0, column=2, padx=(4, 4), pady=8)
+
+        ctk.CTkButton(
+            toolbar,
+            text="Clear",
+            width=66,
+            height=26,
+            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=config.COLOR_ERROR,
+            hover_color="#e11d48",
+            command=self._clear_canvas,
+        ).grid(row=0, column=3, padx=(4, 12), pady=8)
+
+        board = ctk.CTkFrame(
+            win,
+            fg_color=config.COLOR_PANEL,
+            corner_radius=10,
+            border_width=1,
+            border_color=config.COLOR_BORDER,
+        )
+        board.grid(row=1, column=0, padx=12, pady=(0, 12), sticky="nsew")
+        board.grid_columnconfigure(0, weight=1)
+        board.grid_rowconfigure(0, weight=1)
+
+        initial_rgb = self.canvas.get_canvas_rgb()
+        pil_img = Image.fromarray(initial_rgb)
+        self._canvas_ctk_image = ctk.CTkImage(
+            light_image=pil_img,
+            dark_image=pil_img,
+            size=(config.FRAME_WIDTH, config.FRAME_HEIGHT),
+        )
+        self._canvas_label = ctk.CTkLabel(board, text="", image=self._canvas_ctk_image)
+        self._canvas_label.grid(row=0, column=0, padx=12, pady=12, sticky="nsew")
+
+        self._canvas_window = win
+        self._last_canvas_render_key = (self.canvas.version, None, False)
+
+    def _show_canvas_window(self) -> None:
+        self._ensure_canvas_window()
+        if self._canvas_window is not None:
+            self._canvas_window.deiconify()
+            self._canvas_window.lift()
+            self._refresh_canvas_window(force=True)
+        self._canvas_window_btn.configure(text="Hide Canvas Window")
+
+    def _hide_canvas_window(self) -> None:
+        if self._canvas_window is not None and self._canvas_window.winfo_exists():
+            self._canvas_window.withdraw()
+        self._canvas_window_btn.configure(text="Open Canvas Window")
+
+    def _toggle_canvas_window(self) -> None:
+        if (
+            self._canvas_window is not None
+            and self._canvas_window.winfo_exists()
+            and self._canvas_window.state() != "withdrawn"
+        ):
+            self._hide_canvas_window()
+        else:
+            self._show_canvas_window()
+
+    def _refresh_canvas_window(
+        self,
+        cursor_pos: Optional[Tuple[int, int]] = None,
+        drawing: bool = False,
+        force: bool = False,
+    ) -> None:
+        if (
+            self._canvas_window is None
+            or not self._canvas_window.winfo_exists()
+            or self._canvas_window.state() == "withdrawn"
+            or self._canvas_ctk_image is None
+        ):
+            return
+
+        render_key = (self.canvas.version, cursor_pos, drawing)
+        if not force and render_key == self._last_canvas_render_key:
+            return
+        self._last_canvas_render_key = render_key
+
+        canvas_rgb = self.canvas.get_canvas_rgb(cursor_pos=cursor_pos, drawing=drawing)
+        pil_img = Image.fromarray(canvas_rgb)
+        self._canvas_ctk_image.configure(light_image=pil_img, dark_image=pil_img)
+
+        if self._canvas_status_label is not None:
+            if drawing:
+                self._canvas_status_label.configure(
+                    text="DRAWING · Index + middle together lifts pen",
+                    text_color=config.COLOR_ACTIVE,
+                )
+            else:
+                self._canvas_status_label.configure(
+                    text="PEN UP · Raise index finger to draw",
+                    text_color=config.COLOR_MUTED,
+                )
+
     # ------------------------------------------------------------ Slider handlers
     def _on_sensitivity_change(self, value: float) -> None:
         self.controller.set_sensitivity(value)
@@ -406,6 +899,65 @@ class AirCtrlApp(ctk.CTk):
         self.recognizer.set_scroll_sensitivity(value)
         self._scroll_value_label.configure(text=f"{value:.2f}×")
 
+    def _on_volume_smoothing_change(self, value: float) -> None:
+        self.volume.set_smoothing_alpha(value)
+        self._vol_smooth_value_label.configure(text=f"{value:.2f}")
+
+    def _set_volume_preset(self, percent: int) -> None:
+        pct = self.volume.set_percent(percent)
+        self._update_volume_ui(pct)
+
+    def _update_volume_ui(self, percent: int) -> None:
+        clamped = max(0, min(100, int(percent)))
+        self._vol_pct_label.configure(text=f"{clamped:d}%")
+        self._vol_progress.set(clamped / 100.0)
+        if clamped == 0:
+            self._vol_progress.configure(progress_color=config.COLOR_ERROR)
+        elif clamped >= 85:
+            self._vol_progress.configure(progress_color=config.COLOR_PAUSED)
+        else:
+            self._vol_progress.configure(progress_color=config.COLOR_ACTIVE)
+
+        self._vol_backend_label.configure(
+            text=self.volume.backend_name,
+            text_color=config.COLOR_ACTIVE if self.volume.is_available else config.COLOR_PAUSED,
+        )
+
+    def _set_canvas_color(self, hex_color: str) -> None:
+        self.canvas.set_color(hex_color)
+        self._active_color_chip.configure(fg_color=hex_color)
+        lower = hex_color.lower()
+        for key, btn in self._swatch_buttons.items():
+            if key == lower:
+                btn.configure(border_width=2, border_color="#ffffff")
+            else:
+                btn.configure(border_width=1, border_color=config.COLOR_BORDER)
+
+    def _pick_canvas_color(self) -> None:
+        parent = (
+            self._canvas_window
+            if self._canvas_window is not None
+            and self._canvas_window.winfo_exists()
+            and self._canvas_window.state() != "withdrawn"
+            else self
+        )
+        _, chosen_hex = colorchooser.askcolor(
+            color=self.canvas.color_hex,
+            title="Select Air Canvas Brush Color",
+            parent=parent,
+        )
+        if chosen_hex:
+            self._set_canvas_color(chosen_hex)
+
+    def _on_brush_thickness_change(self, value: float) -> None:
+        thickness = int(round(value))
+        self.canvas.set_thickness(thickness)
+        self._brush_value_label.configure(text=f"{thickness} px")
+
+    def _clear_canvas(self) -> None:
+        self.canvas.clear()
+        self._refresh_canvas_window(force=True)
+
     # ----------------------------------------------------------- Control handlers
     def _toggle_running(self) -> None:
         if self._worker_thread is not None and self._worker_thread.is_alive():
@@ -418,17 +970,21 @@ class AirCtrlApp(ctk.CTk):
             return
         paused = self.controller.toggle_pause()
         self.recognizer.reset()
+        self.volume.reset_smoothing()
+        self.canvas.lift_pen()
         self._pause_btn.configure(text="Resume Tracking" if paused else "Pause Tracking")
 
     def _start_tracking(self) -> None:
         self._stop_event.clear()
         self.controller.set_paused(False)
         self.recognizer.reset()
+        self.volume.reset_smoothing()
+        self.canvas.lift_pen()
         self._last_error_rendered = ""
         self._notice_label.configure(text="")
 
         self._toggle_btn.configure(
-            text="Stop Air Mouse",
+            text="Stop AIRCTRL",
             fg_color=config.COLOR_ERROR,
             hover_color="#e11d48",
         )
@@ -449,9 +1005,16 @@ class AirCtrlApp(ctk.CTk):
 
         self.controller.reset_smoothing()
         self.recognizer.reset()
+        self.volume.reset_smoothing()
+        self.canvas.lift_pen()
 
         with self._state_lock:
-            self._latest = FrameSnapshot(running=False)
+            self._latest = FrameSnapshot(
+                running=False,
+                mode=self._active_mode,
+                volume_percent=self.volume.current_percent,
+                canvas_version=self.canvas.version,
+            )
         self._last_frame_seq = -1
 
         self._ctk_feed_image.configure(
@@ -459,11 +1022,12 @@ class AirCtrlApp(ctk.CTk):
             dark_image=self._placeholder_img,
         )
         self._toggle_btn.configure(
-            text="Start Air Mouse",
+            text="Start AIRCTRL",
             fg_color=config.COLOR_ACTIVE,
             hover_color="#059669",
         )
         self._pause_btn.configure(state="disabled", text="Pause Tracking")
+        self._refresh_canvas_window(cursor_pos=None, drawing=False, force=True)
 
     # ------------------------------------------------------------ Background loop
     @staticmethod
@@ -485,9 +1049,12 @@ class AirCtrlApp(ctk.CTk):
         return cap
 
     def _vision_loop(self) -> None:
-        """Capture webcam frames, run hand tracking, and execute mouse actions."""
+        """Capture webcam frames, run hand tracking, and execute active mode actions."""
         cap: Optional[cv2.VideoCapture] = None
         tracker: Optional[HandTracker] = None
+
+        # Initialize COM for pycaw strictly on this worker thread
+        self.volume.init_thread()
 
         try:
             cap = self._open_camera(config.CAMERA_INDEX)
@@ -495,6 +1062,8 @@ class AirCtrlApp(ctk.CTk):
                 with self._state_lock:
                     self._latest = FrameSnapshot(
                         running=False,
+                        mode=self._get_active_mode(),
+                        volume_percent=self.volume.current_percent,
                         error="Webcam unavailable or in use by another app.",
                     )
                 return
@@ -505,6 +1074,7 @@ class AirCtrlApp(ctk.CTk):
             fps_ema = 0.0
             consecutive_failures = 0
             frame_seq = 0
+            prev_mode = self._get_active_mode()
 
             while not self._stop_event.is_set():
                 ok, frame = cap.read()
@@ -514,6 +1084,8 @@ class AirCtrlApp(ctk.CTk):
                         with self._state_lock:
                             self._latest = FrameSnapshot(
                                 running=False,
+                                mode=self._get_active_mode(),
+                                volume_percent=self.volume.current_percent,
                                 error="Lost connection to webcam stream.",
                             )
                         return
@@ -521,16 +1093,28 @@ class AirCtrlApp(ctk.CTk):
                     continue
                 consecutive_failures = 0
 
-                # Guarantee 640x480 working resolution and mirror horizontally
                 if frame.shape[1] != config.FRAME_WIDTH or frame.shape[0] != config.FRAME_HEIGHT:
                     frame = cv2.resize(frame, (config.FRAME_WIDTH, config.FRAME_HEIGHT))
                 frame = cv2.flip(frame, 1)
 
+                active_mode = self._get_active_mode()
+                if active_mode != prev_mode:
+                    prev_mode = active_mode
+                    self.controller.reset_smoothing()
+                    self.volume.reset_smoothing()
+                    self.canvas.lift_pen()
+                    self.recognizer.set_mode(active_mode)
+
                 detection = tracker.detect(frame)
                 is_paused = self.controller.is_paused
+                canvas_cursor: Optional[Tuple[int, int]] = None
+                canvas_drawing = False
+                volume_pct = self.volume.current_percent
 
                 if is_paused:
                     self.controller.reset_smoothing()
+                    self.volume.reset_smoothing()
+                    self.canvas.lift_pen()
                     self.recognizer.reset()
                     result = GestureResult(state=GestureState.IDLE)
                 elif detection is not None:
@@ -542,50 +1126,88 @@ class AirCtrlApp(ctk.CTk):
                         fingers_up=detection.fingers_up,
                         thumb_index_dist=thumb_index_dist,
                         index_middle_dist=index_middle_dist,
+                        mode=active_mode,
                     )
                 else:
                     self.controller.reset_smoothing()
+                    self.volume.reset_smoothing()
+                    self.canvas.lift_pen()
                     result = self.recognizer.recognize(
                         landmarks=None,
                         fingers_up=None,
                         thumb_index_dist=None,
                         index_middle_dist=None,
+                        mode=active_mode,
                     )
 
-                # Execute OS mouse actions only when active
+                # Execute active mode behavior only when not paused
                 if not is_paused:
-                    if result.state == GestureState.MOVE and result.cursor_pos is not None:
-                        self.controller.move_cursor(
-                            result.cursor_pos[0],
-                            result.cursor_pos[1],
-                            config.FRAME_WIDTH,
-                            config.FRAME_HEIGHT,
-                        )
-                    elif result.state == GestureState.LEFT_CLICK:
-                        if result.trigger_left_click:
+                    if active_mode == AppMode.MOUSE:
+                        if result.state == GestureState.MOVE and result.cursor_pos is not None:
+                            self.controller.move_cursor(
+                                result.cursor_pos[0],
+                                result.cursor_pos[1],
+                                config.FRAME_WIDTH,
+                                config.FRAME_HEIGHT,
+                            )
+                        elif result.state == GestureState.LEFT_CLICK and result.trigger_left_click:
                             self.controller.left_click()
-                    elif result.state == GestureState.RIGHT_CLICK:
-                        if result.trigger_right_click:
+                        elif result.state == GestureState.RIGHT_CLICK and result.trigger_right_click:
                             self.controller.right_click()
-                    elif result.state == GestureState.SCROLL and result.scroll_delta != 0:
-                        self.controller.scroll(result.scroll_delta)
+                        elif result.state == GestureState.SCROLL and result.scroll_delta != 0:
+                            self.controller.scroll(result.scroll_delta)
 
-                # Annotate frame for live dashboard preview
-                tracker.draw_roi(frame, paused=is_paused)
+                    elif active_mode == AppMode.VOLUME:
+                        if result.state == GestureState.VOLUME and result.pinch_distance is not None:
+                            volume_pct = self.volume.update_from_pinch(result.pinch_distance)
+
+                    elif active_mode == AppMode.CANVAS:
+                        if result.state == GestureState.DRAW and result.draw_pos is not None:
+                            canvas_cursor = self.canvas.draw_to(
+                                result.draw_pos[0], result.draw_pos[1]
+                            )
+                            canvas_drawing = True
+                        else:
+                            self.canvas.lift_pen()
+                            canvas_cursor = result.draw_pos
+                            canvas_drawing = False
+
+                # Mode-specific frame rendering & overlays
+                if active_mode == AppMode.MOUSE:
+                    tracker.draw_roi(frame, paused=is_paused)
+                elif active_mode == AppMode.CANVAS:
+                    self.canvas.overlay_on_frame(
+                        frame, cursor_pos=canvas_cursor, drawing=canvas_drawing
+                    )
+                    frame_color = (11, 158, 245) if is_paused else (250, 139, 167)
+                    tracker.draw_mode_frame(frame, color_bgr=frame_color)
+
                 if detection is not None:
                     accent_map = {
                         GestureState.MOVE: (129, 185, 16),        # emerald
                         GestureState.LEFT_CLICK: (238, 211, 34),  # cyan
                         GestureState.RIGHT_CLICK: (246, 130, 59), # blue
                         GestureState.SCROLL: (245, 91, 168),      # violet
+                        GestureState.VOLUME: (238, 211, 34),      # cyan
+                        GestureState.DRAW: (129, 185, 16),        # emerald
+                        GestureState.PEN_UP: (11, 158, 245),      # amber
                         GestureState.IDLE: (139, 148, 158),       # slate
                     }
-                    accent = (11, 158, 245) if is_paused else accent_map.get(result.state, (129, 185, 16))
-                    tracker.draw_landmarks(
-                        frame,
-                        detection,
-                        accent_bgr=accent,
+                    accent = (
+                        (11, 158, 245)
+                        if is_paused
+                        else accent_map.get(result.state, (129, 185, 16))
                     )
+                    tracker.draw_landmarks(frame, detection, accent_bgr=accent)
+
+                    if active_mode == AppMode.VOLUME:
+                        tracker.draw_volume_indicator(
+                            frame,
+                            detection.landmarks[4],
+                            detection.landmarks[8],
+                            volume_pct,
+                            paused=is_paused,
+                        )
 
                 now = time.monotonic()
                 dt = max(1e-6, now - prev_time)
@@ -602,15 +1224,22 @@ class AirCtrlApp(ctk.CTk):
                         rgb_frame=rgb_frame,
                         frame_seq=frame_seq,
                         fps=fps_ema,
+                        mode=active_mode,
                         gesture=result.state,
                         paused=self.controller.is_paused,
                         running=True,
+                        volume_percent=volume_pct,
+                        canvas_cursor=canvas_cursor,
+                        canvas_drawing=canvas_drawing,
+                        canvas_version=self.canvas.version,
                         notice=notice,
                     )
         except Exception as exc:
             with self._state_lock:
                 self._latest = FrameSnapshot(
                     running=False,
+                    mode=self._get_active_mode(),
+                    volume_percent=self.volume.current_percent,
                     error=f"Tracking error: {exc}",
                 )
         finally:
@@ -618,6 +1247,7 @@ class AirCtrlApp(ctk.CTk):
                 tracker.close()
             if cap is not None:
                 cap.release()
+            self.volume.close_thread()
 
     # ------------------------------------------------------------ Main-thread poll
     def _schedule_ui_refresh(self) -> None:
@@ -636,7 +1266,7 @@ class AirCtrlApp(ctk.CTk):
             err_img = self._make_placeholder_image("Camera Error", snap.error)
             self._ctk_feed_image.configure(light_image=err_img, dark_image=err_img)
             self._toggle_btn.configure(
-                text="Start Air Mouse",
+                text="Start AIRCTRL",
                 fg_color=config.COLOR_ACTIVE,
                 hover_color="#059669",
             )
@@ -654,6 +1284,14 @@ class AirCtrlApp(ctk.CTk):
 
             self._fps_badge.configure(text=f"FPS: {snap.fps:4.1f}")
             self._gesture_label.configure(text=snap.gesture.value)
+
+            if snap.mode == AppMode.VOLUME:
+                self._update_volume_ui(snap.volume_percent)
+            elif snap.mode == AppMode.CANVAS:
+                self._refresh_canvas_window(
+                    cursor_pos=snap.canvas_cursor,
+                    drawing=snap.canvas_drawing,
+                )
 
             if snap.paused:
                 self._status_badge.configure(text="PAUSED", fg_color=config.COLOR_PAUSED)
@@ -684,4 +1322,10 @@ class AirCtrlApp(ctk.CTk):
             self._ui_after_id = None
 
         self._stop_tracking()
+        self.volume.close_thread()
+        if self._canvas_window is not None and self._canvas_window.winfo_exists():
+            try:
+                self._canvas_window.destroy()
+            except Exception:
+                pass
         self.destroy()

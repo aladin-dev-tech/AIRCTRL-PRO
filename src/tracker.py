@@ -183,12 +183,16 @@ class HandTracker:
         margin_top: int = config.ROI_MARGIN_TOP,
         margin_bottom: int = config.ROI_MARGIN_BOTTOM,
         paused: bool = False,
+        color_bgr: Optional[Tuple[int, int, int]] = None,
     ) -> None:
         """Draw the active cursor-mapping ROI box on the frame."""
         h, w = frame_bgr.shape[:2]
         x1, y1 = margin_x, margin_top
         x2, y2 = w - margin_x, h - margin_bottom
-        color = (0, 165, 255) if paused else (238, 211, 34)  # BGR: amber or cyan
+        if color_bgr is not None:
+            color = color_bgr
+        else:
+            color = (0, 165, 255) if paused else (238, 211, 34)  # BGR: amber or cyan
 
         cv2.rectangle(frame_bgr, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
 
@@ -203,6 +207,63 @@ class HandTracker:
         ):
             cv2.line(frame_bgr, (cx, cy), (cx + dx, cy), color, thick, cv2.LINE_AA)
             cv2.line(frame_bgr, (cx, cy), (cx, cy + dy), color, thick, cv2.LINE_AA)
+
+    @staticmethod
+    def draw_volume_indicator(
+        frame_bgr: np.ndarray,
+        thumb_tip: Point,
+        index_tip: Point,
+        volume_percent: int,
+        paused: bool = False,
+    ) -> None:
+        """Draw a live thumb-index pinch line and percentage badge for Volume mode."""
+        color = (11, 158, 245) if paused else (238, 211, 34)
+        cv2.line(frame_bgr, thumb_tip, index_tip, color, 3, cv2.LINE_AA)
+
+        mx = (thumb_tip[0] + index_tip[0]) // 2
+        my = (thumb_tip[1] + index_tip[1]) // 2
+        cv2.circle(frame_bgr, (mx, my), 6, color, -1, cv2.LINE_AA)
+        cv2.circle(frame_bgr, (mx, my), 8, (255, 255, 255), 1, cv2.LINE_AA)
+
+        # On-frame pill badge showing current volume percentage
+        label = f"VOL {volume_percent:d}%"
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        (tw, th), _ = cv2.getTextSize(label, font, 0.52, 2)
+        bx = max(8, min(frame_bgr.shape[1] - tw - 20, mx + 12))
+        by = max(th + 14, min(frame_bgr.shape[0] - 12, my))
+        cv2.rectangle(frame_bgr, (bx - 6, by - th - 6), (bx + tw + 6, by + 6), (22, 27, 34), -1)
+        cv2.rectangle(frame_bgr, (bx - 6, by - th - 6), (bx + tw + 6, by + 6), color, 1, cv2.LINE_AA)
+        cv2.putText(frame_bgr, label, (bx, by), font, 0.52, (230, 237, 243), 2, cv2.LINE_AA)
+
+        # Left-edge vertical volume bar
+        bar_x1, bar_x2 = 22, 38
+        bar_y1, bar_y2 = 90, frame_bgr.shape[0] - 90
+        bar_h = max(1, bar_y2 - bar_y1)
+        fill_y = int(round(bar_y2 - (max(0, min(100, volume_percent)) / 100.0) * bar_h))
+        cv2.rectangle(frame_bgr, (bar_x1, bar_y1), (bar_x2, bar_y2), (48, 54, 61), 2)
+        if volume_percent > 0:
+            bar_color = (11, 158, 245) if paused else (129, 185, 16)
+            cv2.rectangle(frame_bgr, (bar_x1 + 2, fill_y), (bar_x2 - 2, bar_y2 - 2), bar_color, -1)
+
+    @staticmethod
+    def draw_mode_frame(
+        frame_bgr: np.ndarray,
+        color_bgr: Tuple[int, int, int] = (250, 139, 167),
+    ) -> None:
+        """Draw crisp corner frame brackets indicating full-frame Canvas tracking."""
+        h, w = frame_bgr.shape[:2]
+        pad = 12
+        corner = 24
+        thick = 2
+        x1, y1, x2, y2 = pad, pad, w - pad, h - pad
+        for (cx, cy, dx, dy) in (
+            (x1, y1, corner, corner),
+            (x2, y1, -corner, corner),
+            (x1, y2, corner, -corner),
+            (x2, y2, -corner, -corner),
+        ):
+            cv2.line(frame_bgr, (cx, cy), (cx + dx, cy), color_bgr, thick, cv2.LINE_AA)
+            cv2.line(frame_bgr, (cx, cy), (cx, cy + dy), color_bgr, thick, cv2.LINE_AA)
 
     @staticmethod
     def draw_landmarks(
